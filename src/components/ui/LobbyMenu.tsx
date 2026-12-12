@@ -2,8 +2,12 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, Bot, Globe2, Users } from "lucide-react";
+import { Chess } from "chess.js";
 import { useChessStore } from "@/store/useChessStore";
 import { i18n } from "@/utils/i18n";
+import { initializePieces } from "@/utils/chessLogic";
+import { getSupabaseBrowserClient } from "@/lib/supabase/client";
+import { subscribeToGameRoom } from "@/lib/supabase/multiplayer";
 import { MenuAttractMode } from "./MenuAttractMode";
 
 export function LobbyMenu() {
@@ -18,7 +22,8 @@ export function LobbyMenu() {
   const enterLobby = useChessStore((s) => s.enterLobby);
   const startGame = useChessStore((s) => s.startGame);
   const returnToMenu = useChessStore((s) => s.returnToMenu);
-  const enterSpectator = useChessStore((s) => s.enterSpectator);
+  const setOnlineRoom = useChessStore((s) => s.setOnlineRoom);
+  const onlineRoomCode = useChessStore((s) => s.onlineRoomCode);
   const language = useChessStore((s) => s.language);
   const t = i18n(language);
   const [roomName, setRoomName] = useState("PRIVATE ARENA");
@@ -31,6 +36,12 @@ export function LobbyMenu() {
     { name: string; time: number; code: string }[]
   >([]);
   const activeRoomCode = useRef<string | null>(null);
+  const supabase = getSupabaseBrowserClient();
+  const [roomGuestId, setRoomGuestId] = useState<string | null>(null);
+  const [roomHostId, setRoomHostId] = useState<string | null>(null);
+  const [roomBusy, setRoomBusy] = useState(false);
+  const [roomError, setRoomError] = useState("");
+  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
 
   useEffect(() => {
     return useChessStore.subscribe((state, previousState) => {
@@ -59,6 +70,78 @@ export function LobbyMenu() {
       setRoomCode("");
     });
   }, []);
+
+  useEffect(() => {
+    if (!supabase || gameMode !== "online") return;
+
+    void supabase.auth.getSession().then(({ data }) => {
+      setCurrentUserId(data.session?.user.id ?? null);
+    });
+
+    const loadRooms = () => {
+      void supabase
+        .from("game_rooms")
+        .select("code,name,time_control,status,guest_id")
+        .eq("visibility", "open")
+        .eq("status", "waiting")
+        .is("guest_id", null)
+        .order("created_at", { ascending: false })
+        .then(({ data }) => {
+          setOpenRooms(
+            (data ?? []).map((room) => ({
+              name: room.name,
+              time: room.time_control,
+              code: room.code,
+            }))
+          );
+        });
+    };
+
+    loadRooms();
+    const channel = supabase
+      .channel("open-game-rooms")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "game_rooms", filter: "visibility=eq.open" },
+        () => loadRooms()
+      )
+      .subscribe();
+
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [gameMode, supabase]);
+
+  useEffect(() => {
+    if (!supabase || !onlineRoomCode) return;
+
+    return subscribeToGameRoom(
+      onlineRoomCode,
+      (room) => {
+        setRoomHostId(room.host_id);
+        setRoomGuestId(room.guest_id);
+        setLobbyName(room.name);
+        if (room.status === "playing") startGame();
+      },
+      (fen, winner) => {
+        const nextChess = new Chess(fen);
+        useChessStore.setState({
+          chess: nextChess,
+          pieces: initializePieces(nextChess),
+          turn: nextChess.turn(),
+          isCheck: nextChess.inCheck(),
+          isCheckmate: nextChess.isCheckmate(),
+          isStalemate: nextChess.isStalemate(),
+          isDraw: nextChess.isDraw(),
+          winner,
+          isGameStarted: true,
+          lobbyMode: "game",
+          selectedSquare: null,
+          validMoves: [],
+        });
+      }
+    );
+  }, [onlineRoomCode, setLobbyName, startGame, supabase]);
 
   if (lobbyMode === "game") return null;
 
@@ -131,14 +214,35 @@ export function LobbyMenu() {
                             <span className="font-mono text-[8px] text-neon-soft">{room.time}M</span>
                             <button
                               type="button"
-                              onClick={(event) => {
+                              disabled={roomBusy}
+                              onClick={async (event) => {
                                 event.stopPropagation();
-                                activeRoomCode.current = room.code;
-                                enterSpectator(room.name);
+                                if (!supabase) return;
+                                setRoomBusy(true);
+                                setRoomError("");
+                                const { data: sessionData } = await supabase.auth.getSession();
+                                if (!sessionData.session) {
+                                  setRoomBusy(false);
+                                  setRoomError("SIGN IN REQUIRED");
+                                  return;
+                                }
+                                const { data, error } = await supabase.rpc("join_game_room", { room_code: room.code });
+                                setRoomBusy(false);
+                                if (error || !data) {
+                                  setRoomError(error?.message ?? "Could not join room");
+                                  return;
+                                }
+                                activeRoomCode.current = data.code;
+                                setRoomCode(data.code);
+                                setRoomCreated(true);
+                                setLobbyName(data.name);
+                                setRoomHostId(data.host_id);
+                                setRoomGuestId(data.guest_id);
+                                setOnlineRoom(data.code, sessionData.session.user.id === data.host_id ? "w" : "b");
                               }}
-                              className="rounded border border-crimson/30 px-2 py-1 font-mono text-[8px] text-crimson"
+                              className="rounded border border-neon/30 px-2 py-1 font-mono text-[8px] text-neon-soft"
                             >
-                              SPECTATE
+                              JOIN
                             </button>
                           </span>
                         </div>
@@ -185,24 +289,41 @@ export function LobbyMenu() {
                   ) : (
                     <button
                       type="button"
-                      onClick={() => {
-                        setLobbyName(roomName);
-                        const code = Array.from({ length: 6 }, () =>
-                          "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[Math.floor(Math.random() * 32)]
-                        ).join("");
-                        activeRoomCode.current = code;
-                        setRoomCode(code);
-                        if (roomVisibility === "open") {
-                          setOpenRooms((rooms) => [
-                            { name: roomName.trim() || "PRIVATE ARENA", time: clockPresetMinutes, code },
-                            ...rooms,
-                          ]);
+                      disabled={roomBusy || !supabase}
+                      onClick={async () => {
+                        if (!supabase) {
+                          setRoomError("SUPABASE NOT CONFIGURED");
+                          return;
                         }
+                        setRoomBusy(true);
+                        setRoomError("");
+                        const { data: sessionData } = await supabase.auth.getSession();
+                        if (!sessionData.session) {
+                          setRoomBusy(false);
+                          setRoomError("SIGN IN REQUIRED");
+                          return;
+                        }
+                        const { data, error } = await supabase.rpc("create_game_room", {
+                          room_name: roomName,
+                          room_visibility: roomVisibility,
+                          room_time_control: clockPresetMinutes,
+                        });
+                        setRoomBusy(false);
+                        if (error || !data) {
+                          setRoomError(error?.message ?? "Could not create room");
+                          return;
+                        }
+                        activeRoomCode.current = data.code;
+                        setRoomCode(data.code);
                         setRoomCreated(true);
+                        setRoomHostId(data.host_id);
+                        setRoomGuestId(data.guest_id);
+                        setLobbyName(data.name);
+                        setOnlineRoom(data.code, "w");
                       }}
                       className="action-btn w-full border-neon/40 bg-neon/10 py-2 text-neon-soft"
                     >
-                      CREATE ROOM
+                      {roomBusy ? "CREATING..." : "CREATE ROOM"}
                     </button>
                   )}
                   <div>
@@ -215,8 +336,31 @@ export function LobbyMenu() {
                     />
                     <button
                       type="button"
-                      disabled={joinCode.length !== 6}
-                      onClick={() => setLobbyName(`PRIVATE ${joinCode}`)}
+                      disabled={joinCode.length !== 6 || roomBusy || !supabase}
+                      onClick={async () => {
+                        if (!supabase) return;
+                        setRoomBusy(true);
+                        setRoomError("");
+                        const { data: sessionData } = await supabase.auth.getSession();
+                        if (!sessionData.session) {
+                          setRoomBusy(false);
+                          setRoomError("SIGN IN REQUIRED");
+                          return;
+                        }
+                        const { data, error } = await supabase.rpc("join_game_room", { room_code: joinCode });
+                        setRoomBusy(false);
+                        if (error || !data) {
+                          setRoomError(error?.message ?? "Room not found");
+                          return;
+                        }
+                        activeRoomCode.current = data.code;
+                        setRoomCode(data.code);
+                        setRoomCreated(true);
+                        setLobbyName(data.name);
+                        setRoomHostId(data.host_id);
+                        setRoomGuestId(data.guest_id);
+                        setOnlineRoom(data.code, sessionData.session.user.id === data.host_id ? "w" : "b");
+                      }}
                       className="action-btn mt-2 w-full py-2"
                     >
                       JOIN
@@ -245,12 +389,46 @@ export function LobbyMenu() {
               </div>
               <button
                 type="button"
-                onClick={startGame}
-                disabled={gameMode === "online"}
+                onClick={async () => {
+                  if (gameMode !== "online") {
+                    startGame();
+                    return;
+                  }
+                  if (!supabase || !onlineRoomCode) return;
+                  setRoomBusy(true);
+                  setRoomError("");
+                  const { data, error } = await supabase.rpc("start_game_room", { room_code: onlineRoomCode });
+                  setRoomBusy(false);
+                  if (error || !data) {
+                    setRoomError(error?.message ?? "Could not start room");
+                    return;
+                  }
+                  startGame();
+                }}
+                disabled={
+                  gameMode === "online" &&
+                  (!onlineRoomCode ||
+                    !roomGuestId ||
+                    roomBusy ||
+                    roomHostId !== currentUserId)
+                }
                 className="action-btn w-full border-neon/40 bg-neon/10 py-3 text-neon-soft"
               >
-                {gameMode === "online" ? "START" : t.startMatch}
+                {gameMode === "online"
+                  ? roomBusy
+                    ? "STARTING..."
+                    : roomGuestId
+                      ? roomHostId === currentUserId
+                        ? "START"
+                        : "WAITING FOR HOST"
+                      : "WAITING FOR PLAYER"
+                  : t.startMatch}
               </button>
+              {roomError && (
+                <div className="rounded border border-crimson/30 bg-crimson/[0.06] px-2 py-2 text-center font-mono text-[8px] text-crimson">
+                  {roomError}
+                </div>
+              )}
             </div>
           </div>
         </div>

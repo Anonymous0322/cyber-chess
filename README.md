@@ -14,6 +14,7 @@ TypeScript, Tailwind CSS, Three.js / React Three Fiber and GSAP.
 - Local hotseat and AI opponent (easy / medium / hard)
 - Responsive HUD, mobile bottom bar and tactical side panel
 - Static export ready for Capacitor Android
+- Supabase-authenticated public/private online rooms with live move synchronization
 
 ## Requirements
 

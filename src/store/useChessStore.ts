@@ -8,6 +8,7 @@ import {
 } from "@/utils/chessLogic";
 import { soundSynth } from "@/utils/audio";
 import { findBestMove } from "@/utils/ai";
+import { publishGameState } from "@/lib/supabase/multiplayer";
 
 export interface MoveRecord {
   from: Square;
@@ -59,6 +60,8 @@ interface ChessState {
   isSettingsOpen: boolean;
   soundVolume: number;
   language: "uz" | "ru" | "en";
+  onlineRoomCode: string | null;
+  onlinePlayerSide: "w" | "b" | null;
 
   // Actions
   selectSquare: (square: Square | null) => void;
@@ -93,6 +96,7 @@ interface ChessState {
   toggleSettings: () => void;
   setSoundVolume: (volume: number) => void;
   setLanguage: (language: "uz" | "ru" | "en") => void;
+  setOnlineRoom: (code: string | null, side: "w" | "b" | null) => void;
 }
 
 const initialChess = new Chess();
@@ -143,11 +147,14 @@ export const useChessStore = create<ChessState>((set, get) => ({
   isSettingsOpen: false,
   soundVolume: 70,
   language: "uz",
+  onlineRoomCode: null,
+  onlinePlayerSide: null,
 
   selectSquare: (square: Square | null) => {
     const { chess, isActionLocked, turn, gameMode, isAiThinking, winner } = get();
     if (!get().isGameStarted || get().isPaused || get().isSpectator || isActionLocked || isAiThinking || winner) return;
     if (gameMode === "ai" && turn !== get().playerSide) return;
+    if (gameMode === "online" && turn !== get().onlinePlayerSide) return;
 
     if (!square) {
       set({ selectedSquare: null, validMoves: [] });
@@ -328,6 +335,11 @@ export const useChessStore = create<ChessState>((set, get) => ({
         movingPieceId: null,
       });
 
+      if (!isMenuDemo && gameMode === "online" && get().onlineRoomCode) {
+        const roomCode = get().onlineRoomCode;
+        if (roomCode) publishGameState(roomCode, chess.fen(), winner);
+      }
+
       // AI response if AI mode enabled and it's Black's turn
       if (!isMenuDemo && gameMode === "ai" && chess.turn() !== get().playerSide && !chess.isGameOver()) {
         get().triggerAiMove();
@@ -424,6 +436,11 @@ export const useChessStore = create<ChessState>((set, get) => ({
         winner,
         history: [...get().history, historyRecord],
       });
+
+      if (!isMenuDemo && gameMode === "online" && get().onlineRoomCode) {
+        const roomCode = get().onlineRoomCode;
+        if (roomCode) publishGameState(roomCode, chess.fen(), winner);
+      }
 
       // Trigger AI if needed
       if (!isMenuDemo && gameMode === "ai" && chess.turn() !== get().playerSide && !chess.isGameOver()) {
@@ -624,19 +641,19 @@ export const useChessStore = create<ChessState>((set, get) => ({
       lobbyMode: "lobby",
       lobbyName: lobbyName ?? (mode === "ai" ? "AI TRAINING ROOM" : mode === "pvp" ? "LOCAL DUEL" : "GLOBAL ARENA"),
       selectedSide: mode === "online" ? "random" : get().selectedSide,
-      playerSide: mode === "online"
-        ? (Math.random() < 0.5 ? "w" : "b")
-        : get().playerSide,
+      playerSide: get().playerSide,
+      onlineRoomCode: mode === "online" ? null : get().onlineRoomCode,
+      onlinePlayerSide: mode === "online" ? null : get().onlinePlayerSide,
     });
   },
   startGame: () => {
     const state = get();
     let playerSide = state.playerSide;
     let perspective = state.perspective;
-    if (state.gameMode !== "online" && state.selectedSide === "random") {
-      playerSide = Math.random() < 0.5 ? "w" : "b";
+    if (state.gameMode === "online") {
+      playerSide = state.onlinePlayerSide ?? "w";
       perspective = playerSide;
-    } else if (state.gameMode === "online") {
+    } else if (state.selectedSide === "random") {
       playerSide = Math.random() < 0.5 ? "w" : "b";
       perspective = playerSide;
     }
@@ -759,6 +776,8 @@ export const useChessStore = create<ChessState>((set, get) => ({
       clockRunning: false,
       isAiThinking: false,
       isPaused: false,
+      onlineRoomCode: null,
+      onlinePlayerSide: null,
     });
   },
   enterSpectator: (lobbyName) => {
@@ -770,6 +789,8 @@ export const useChessStore = create<ChessState>((set, get) => ({
       lobbyName,
       clockRunning: true,
       lastClockTick: Date.now(),
+      onlineRoomCode: null,
+      onlinePlayerSide: null,
     });
   },
   pauseGame: () => {
@@ -825,4 +846,8 @@ export const useChessStore = create<ChessState>((set, get) => ({
     if (get().isMenuDemo) soundSynth.setMuted(true);
   },
   setLanguage: (language) => set({ language }),
+  setOnlineRoom: (code, side) => set({
+    onlineRoomCode: code,
+    onlinePlayerSide: side,
+  }),
 }));
